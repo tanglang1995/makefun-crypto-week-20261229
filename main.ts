@@ -1,98 +1,106 @@
-// Xiaoheng Crypto Trend — entrypoint for make.fun predicted-crypto-week-02.
+// Xiaoheng Crypto Trend: sandbox entry for predicted-crypto-week-02.
 //
-// The live bot trades paper crypto spot on predicted.gg from our own
-// machine; this sandbox program has one exact job: prove the bind file
-// in the repository is well formed, then hand it to the grader
-// unchanged. It reads PREDICTED.json from the bot directory, checks the
-// handle and the signed bind order inside it, and copies the file byte
-// for byte into the output directory. Nothing here touches the network,
-// and no secret is read or needed: the predicted.gg API key stays
-// outside the repository, with the live runner only.
+// Live spot trades run elsewhere on predicted.gg paper markets. This
+// program only proves the committed bind receipt is coherent and hands
+// it to the grader byte for byte. It opens no sockets and reads no
+// secrets, so the offline sandbox needs nothing but the repository.
 
 import { copyFileSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
-const botDir = process.env.MAKEFUN_BOT_DIR ?? "/bot";
-const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
+const sourceDir = process.env.MAKEFUN_BOT_DIR ?? "/bot";
+const targetDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
+const expectedHandle = "xiaoheng-crypto";
+const nonceShape = /^mf1:[a-z2-7]{40}$/;
 
-// The bind nonce make.fun derives for this entry: "mf1:" plus forty
-// lowercase base32 characters. The resting bind order in PREDICTED.json
-// must carry exactly that shape as its client_order_id.
-const BIND_NONCE = /^mf1:[a-z2-7]{40}$/;
+type JsonObject = { [key: string]: unknown };
 
-type BindFile = {
-  handle?: unknown;
-  order?: unknown;
-  receipt?: unknown;
-};
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+function asObject(value: unknown, label: string): JsonObject {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(label + " must be a JSON object");
+  }
+  return value as JsonObject;
 }
 
-// Strategy parameters the live runner follows during the race week.
-// Pure data, exported so the plan is reviewable from the repository:
-// BTC/ETH spot only, small and low frequency (about two trades a day),
-// because MPPM(gamma = 10) punishes variance hard; one order never
-// opens more than a quarter of equity, and every race order is tagged
-// mf1.<commit8>.<n> so at least 80% of accepted orders are attributable.
-export function strategyPlan(): Record<string, unknown> {
+function asText(value: unknown, label: string): string {
+  if (typeof value !== "string" || value.length === 0) {
+    throw new Error(label + " must be a non-empty string");
+  }
+  return value;
+}
+
+function parseBind(raw: string): JsonObject {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error("PREDICTED.json is not valid JSON");
+  }
+  return asObject(parsed, "PREDICTED.json");
+}
+
+function verifyOrder(order: JsonObject): string {
+  const nonce = asText(order.client_order_id, "order.client_order_id");
+  if (!nonceShape.test(nonce)) {
+    throw new Error("bind nonce has the wrong shape: " + nonce);
+  }
+  if (order.asset_class !== "crypto") {
+    throw new Error("bind order must be a crypto order");
+  }
+  if (order.side !== "buy" || order.type !== "limit") {
+    throw new Error("bind order must be a resting limit buy");
+  }
+  const symbol = asText(order.symbol, "order.symbol");
+  if (!symbol.endsWith("-USD")) {
+    throw new Error("bind order symbol is not a USD spot pair: " + symbol);
+  }
+  return nonce;
+}
+
+function verifyReceipt(receipt: JsonObject, order: JsonObject, nonce: string): void {
+  if (receipt.client_order_id !== nonce) {
+    throw new Error("receipt nonce does not match the bind order");
+  }
+  if (receipt.order_id !== order.id) {
+    throw new Error("receipt order_id does not match the bind order id");
+  }
+  asText(receipt.signature, "receipt.signature");
+  asText(receipt.commitment, "receipt.commitment");
+  if (receipt.agent_id !== order.agent_id) {
+    throw new Error("receipt agent does not match the bind order agent");
+  }
+}
+
+// Race plan the live runner follows, kept as reviewable data: BTC and
+// ETH spot only, roughly two small trades a day, no leverage and no
+// perpetuals, each order tagged mf1.<commit8>.<n> for attribution.
+export function racePlan(): JsonObject {
   return {
-    name: "Xiaoheng Crypto Trend",
-    agentHandle: "xiaoheng-crypto",
-    venue: "predicted.gg paper crypto spot",
-    symbols: ["BTC-USD", "ETH-USD"],
-    style: "small low-frequency spot trend trades, about two per day, no leverage, no perps",
-    sizing: "small fixed fraction of equity per position, topped up in steps",
-    maxOrderEquityShare: 0.25,
-    orderTag: "mf1.<commit8>.<n>",
-    minWindowFills: 10,
-    minTaggedShare: 0.8,
-    objective: "maximise MPPM(gamma = 10); steady risk-adjusted return over swings",
+    agent: expectedHandle,
+    pairs: ["BTC-USD", "ETH-USD"],
+    cadence: "about two trades per day",
+    sizing: "small fraction of equity, never over a quarter in one order",
+    leverage: "none, spot paid in full",
+    fillsTarget: 10,
+    taggedShareTarget: 0.8,
+    scoring: "MPPM gamma 10 rewards steady returns and punishes variance",
   };
 }
 
-function loadBindFile(path: string): BindFile {
-  const raw = readFileSync(path, "utf8");
-  const parsed: unknown = JSON.parse(raw);
-  if (!isRecord(parsed)) {
-    throw new Error("PREDICTED.json must hold one JSON object");
-  }
-  return parsed as BindFile;
-}
-
-function checkBindFile(bind: BindFile): string {
-  if (typeof bind.handle !== "string" || bind.handle.trim() === "") {
-    throw new Error("PREDICTED.json handle must be a non-empty string");
-  }
-  if (!isRecord(bind.order)) {
-    throw new Error("PREDICTED.json order must be an object");
-  }
-  if (!isRecord(bind.receipt)) {
-    throw new Error("PREDICTED.json receipt must be an object");
-  }
-  const nonce = bind.order.client_order_id;
-  if (typeof nonce !== "string" || !BIND_NONCE.test(nonce)) {
-    throw new Error("order.client_order_id must match mf1:<40 base32 chars>");
-  }
-  // The signed receipt must be for this same bind order, not some other
-  // order pasted beside it: same nonce, and a signature actually present.
-  if (bind.receipt.client_order_id !== nonce) {
-    throw new Error("receipt.client_order_id must equal the order nonce");
-  }
-  const signature = bind.receipt.signature;
-  if (typeof signature !== "string" || signature.trim() === "") {
-    throw new Error("receipt.signature must be a non-empty string");
-  }
-  return bind.handle;
-}
-
 function main(): void {
-  const source = join(botDir, "PREDICTED.json");
-  const handle = checkBindFile(loadBindFile(source));
-  mkdirSync(outputDir, { recursive: true });
-  copyFileSync(source, join(outputDir, "PREDICTED.json"));
-  console.log(`bind file for ${handle} copied to ${outputDir}/PREDICTED.json`);
+  const source = join(sourceDir, "PREDICTED.json");
+  const bind = parseBind(readFileSync(source, "utf8"));
+  const handle = asText(bind.handle, "handle");
+  if (handle !== expectedHandle) {
+    throw new Error("unexpected predicted agent handle: " + handle);
+  }
+  const order = asObject(bind.order, "order");
+  const receipt = asObject(bind.receipt, "receipt");
+  const nonce = verifyOrder(order);
+  verifyReceipt(receipt, order, nonce);
+  mkdirSync(targetDir, { recursive: true });
+  copyFileSync(source, join(targetDir, "PREDICTED.json"));
+  console.log("verified bind for " + handle + " (" + nonce + ")");
 }
 
 main();
